@@ -1,45 +1,55 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
+<!-- DRAFT. `loopwork repo-sync <halo-private>` copies this to <halo-private>/competition/SUBMISSION.md.
+Keep it in step with competition/submission.yaml: state no number here that the manifest does not hold. -->
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: ft-inkling
+- Model: thinkingmachines/Inkling-2-Mini
+- Best-use tracks: baseten, modal, white-circle
+- Team lead: @Diogenesoftoronto
+- Branch of the public fork that holds the final code: work
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Loopwork adds elastic loop depth to looped transformers: the loop count k is sampled during training, so at
+inference one model answers fast at k=1 or spends more loops at k=4. On Halo it adds elastic-depth LoRA SFT
+with zero-extra-VRAM self-distillation for Inkling-2-Mini (`experiments/loopwork/configs/inkling2-mini-elastic-lora.yaml`,
+`experiments/loopwork/src/loopwork/elastic/halo_patch.py`). Small-model experiments test the idea first: loop
+scaling and controls (E0), a projection sampler that spends extra loops only where they change the answer
+(E3), and GRPO against elastic self-distillation (E5).
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+<!-- Fill from result.* in submission.yaml once the numbers are final. -->
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python experiments/loopwork/scripts/halo_rerun.py
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+One NVIDIA GPU (measured on H100), no network or tokens, only packages in the Halo 1.3.0 image. It runs the
+quick scale of E0, E3 and E5 and prints the E5 summary as JSON. `--full` runs the paper scale. The provider
+benchmarks (E6/E7) need API credentials and run separately: `uv run loopwork reproduce --stages e6,e7`, or
+`uv run --group baseten loopwork baseten sandbox-reproduce --stages e6,e7` in a Baseten Sandbox.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Halo 1.3.0 (White Circle). Third-party models used for comparison only: Baseten Model APIs, Cloudflare Clef
+and Clef-flash, Contrastive-LM/CLM-v0.1-8B on Qwen/Qwen3-8B.
 
 ## Limits
 
 <!-- Where it does not help, what it costs, what you did not test. -->
 
-## Acknowledgment
+## Open items before final_review: true
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
+- Train the Inkling-2-Mini elastic LoRA on Modal (needs a card on file for GPUs), publish the adapter, and
+  fill finetune.* and result.*.
+- Publish the X post (finetune.post) and the scrubbed trajectories.
+
+## Acknowledgment
 
 - Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
