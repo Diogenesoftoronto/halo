@@ -52,4 +52,4 @@ Contrastive-LM/CLM-v0.1-8B on Qwen/Qwen3-8B.
 
 ## Acknowledgment
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @Diogenesoftoronto, 2026-12-12
