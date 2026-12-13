@@ -99,25 +99,100 @@ def reproduce_gpu(stages: str, scale: str = "full") -> str:
     return f"{stages} ({scale}) done; pull with `loopwork sync`"
 
 
-@gpu_app.function(image=halo_image, gpu="H100:4", volumes={MOUNT: volume}, cpu=32, memory=262144, timeout=6 * 3600)
-def halo_ep4_train(trainer_kind: str, config_yaml_text: str, extra_args: tuple[str, ...] = ()) -> int:
-    """Multi-GPU EP4 (4x H100 80GB) Halo launcher (`sft` or `grpo/offline`) with live volume commits."""
+@gpu_app.function(image=halo_image, gpu="H200", volumes={MOUNT: volume}, cpu=16, memory=131072, timeout=4 * 3600)
+def halo_1gpu_train(
+    trainer_kind: str,
+    config_yaml_text: str,
+    extra_args: tuple[str, ...] = (),
+    run_name: str | None = None,
+    eval_from: str | None = None,
+) -> int:
+    """Single-GPU H200 (141GB, EP1, zero DeepEP) Halo SFT launcher with live volume commits.
+
+    With `run_name`, the elastic trainer also streams metrics into `runs/<yyyymmdd-hhmm>-<run_name>`.
+    With `eval_from` (a checkpoint dir on the volume), the elastic trainer skips training and only evaluates it."""
     import subprocess
     from pathlib import Path
 
+    from loopwork.elastic.launch import find_sft_script
+
+    cfg_path = Path("/tmp/loopwork_1gpu_config.yaml")
+    cfg_path.write_text(config_yaml_text)
+    env = _run_env(run_name, "modal-H200")
+    if eval_from:
+        env["LOOPWORK_EVAL_FROM"] = eval_from
+    if trainer_kind == "elastic-sft":
+        cmd = ["python3", "-m", "loopwork.elastic.launch", str(cfg_path), *extra_args]
+        cwd = find_sft_script().parents[2]
+    else:
+        cmd = ["python3", str(find_sft_script()), str(cfg_path), *extra_args]
+        cwd = find_sft_script().parents[2]
+    with committing():
+        res = subprocess.run(cmd, check=True, cwd=cwd, env=env)
+    return res.returncode
+
+
+def _run_env(run_name: str | None, host: str) -> dict[str, str]:
+    import os
+
+    env = dict(os.environ)
+    if run_name:
+        env.update(LOOPWORK_OUT=RUNS, LOOPWORK_RUN_NAME=run_name, LOOPWORK_HOST=host)
+    return env
+
+
+@gpu_app.function(image=halo_image, gpu="H100:4", volumes={MOUNT: volume}, cpu=32, memory=262144, timeout=6 * 3600)
+def halo_ep4_train(
+    trainer_kind: str, config_yaml_text: str, extra_args: tuple[str, ...] = (), run_name: str | None = None
+) -> int:
+    """Multi-GPU EP4 (4x H100 80GB) Halo launcher with live volume commits.
+
+    `trainer_kind` is a `halo launch` method (`sft`, `grpo/offline`) or `elastic-sft`: Halo's own SFT script with
+    the elastic trainer swapped in at runtime (`loopwork.elastic.launch`; the image is not modified)."""
+    import subprocess
+    from pathlib import Path
+
+    from loopwork.elastic.launch import find_sft_script
+
     cfg_path = Path("/tmp/loopwork_ep4_config.yaml")
     cfg_path.write_text(config_yaml_text)
-    cmd = [
-        "halo",
-        "launch",
-        trainer_kind,
-        str(cfg_path),
-        "--nproc",
-        "4",
-        "--expert_parallel_size",
-        "4",
-        *extra_args,
-    ]
+    env = _run_env(run_name, "modal-4xH100")
+    ep = ["--expert_parallel_size=4"]
+    if trainer_kind == "elastic-sft":
+        launcher = ["torchrun", "--nproc_per_node", "4", "-m", "loopwork.elastic.launch"]
+        cmd = [*launcher, str(cfg_path), *ep, *extra_args]
+        cwd = find_sft_script().parents[2]
+    else:
+        cmd = ["halo", "launch", trainer_kind, str(cfg_path), "--nproc", "4", *ep, *extra_args]
+        cwd = None
     with committing():
-        res = subprocess.run(cmd, check=True)
+        res = subprocess.run(cmd, check=True, cwd=cwd, env=env)
     return res.returncode
+
+
+@gpu_app.function(image=halo_image, gpu="H200", volumes={MOUNT: volume}, cpu=8, memory=131072, timeout=10 * 3600)
+def decision_study(cfg_json: str) -> str:
+    """E9: one arm (base | e2lora | lora | unfreeze) of the decision-mix depth study on one H200."""
+    import os
+    from pathlib import Path
+
+    os.environ["LOOPWORK_OUT"] = RUNS
+    os.environ.setdefault("LOOPWORK_HOST", "modal-H200")
+    from loopwork.clm.decision import StudyConfig, run_study
+
+    with committing():
+        return run_study(Path(RUNS), StudyConfig.from_json(cfg_json))
+
+
+@gpu_app.function(image=halo_image, gpu="H200", volumes={MOUNT: volume}, cpu=8, memory=131072, timeout=2 * 3600)
+def decision_checkpoint_eval(cfg_json: str) -> str:
+    """E9: score a saved backbone + head on another item set (no training) on one H200."""
+    import os
+    from pathlib import Path
+
+    os.environ["LOOPWORK_OUT"] = RUNS
+    os.environ.setdefault("LOOPWORK_HOST", "modal-H200")
+    from loopwork.clm.decision import CheckpointEval, run_checkpoint_eval
+
+    with committing():
+        return run_checkpoint_eval(Path(RUNS), CheckpointEval.from_json(cfg_json))

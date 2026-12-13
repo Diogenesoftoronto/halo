@@ -34,6 +34,7 @@ def _mount_optional(module: str, name: str, help_: str) -> None:
 _mount_optional("loopwork.lab.cli", "lab", "E0: tiny looped transformers on the local GPU.")
 _mount_optional("loopwork.dashboard.cli", "dashboard", "Run dashboard (live) and static export.")
 _mount_optional("loopwork.arena.cli", "arena", "E6: /v1/systemone decision benchmark, Quake DM & video demos.")
+_mount_optional("loopwork.data.cli", "data", "Synthetic decision data with answers known for sure.")
 
 
 # --- runs ------------------------------------------------------------------------------------------
@@ -157,6 +158,73 @@ def cloud_e1(
     console.print(f"done: runs/{run_id}")
 
 
+@cloud.command("decision")
+def cloud_decision(
+    arms: Annotated[str, typer.Option(help="Comma list of base,e2lora,lora,unfreeze (one H200 each, in parallel).")] = (
+        "base,e2lora,lora,unfreeze"
+    ),
+    data_dir: Annotated[str, typer.Option(help="Volume dir written by `loopwork data export-decision`.")] = (
+        "/mnt/halo/data/decisions/e9"
+    ),
+    n_train: Annotated[int | None, typer.Option()] = None,
+    n_eval: Annotated[int | None, typer.Option()] = None,
+    lr_lora: Annotated[float, typer.Option(help="Backbone learning rate for the lora arm.")] = 2e-4,
+    lr_unfreeze: Annotated[float, typer.Option(help="Backbone learning rate for the unfreeze arm.")] = 2e-5,
+    epochs: Annotated[float, typer.Option()] = 1.0,
+    smoke: Annotated[bool, typer.Option(help="Tiny sizes, to check every code path end to end.")] = False,
+) -> None:
+    """E9: the decision mix at loop depth 1-4; frozen + CLM head vs E2 LoRA vs LoRA vs unfrozen core (detached)."""
+    from loopwork.clm.decision import StudyConfig
+    from loopwork.jobs import decision_study, gpu_app
+
+    with gpu_app.run(detach=True):
+        for arm in [a for a in arms.split(",") if a]:
+            cfg = StudyConfig(
+                arm=arm,
+                data_dir=data_dir,
+                n_train=n_train,
+                n_eval=n_eval,
+                lr_backbone={"lora": lr_lora, "unfreeze": lr_unfreeze}.get(arm),
+                epochs=epochs,
+                wikitext_chunks=2 if smoke else 24,
+                smoke=smoke,
+            )
+            call = decision_study.spawn(cfg.to_json())
+            console.print(f"spawned E9 {arm}: {call.object_id}")
+    console.print("follow with `loopwork sync --watch`")
+
+
+E9_BEST = {
+    "base": "20261210-0732-e9-decision-base",
+    "e2lora": "20261210-0732-e9-decision-e2lora",
+    "lora": "20261210-0736-e9-decision-lora-lr0.0003",
+    "unfreeze": "20261210-0736-e9-decision-unfreeze-lr3e-05",
+}
+
+
+@cloud.command("decision-eval")
+def cloud_decision_eval(
+    data_dir: Annotated[
+        str, typer.Option(help="Volume dir holding items_<set>.jsonl.")
+    ] = "/mnt/halo/data/decisions/local",
+    sets: Annotated[str, typer.Option(help="Comma list of item sets.")] = "local",
+    backbones: Annotated[
+        str, typer.Option(help="Comma list of base,e2lora,lora,unfreeze.")
+    ] = "base,e2lora,lora,unfreeze",
+    label: Annotated[str, typer.Option(help="Run-name label.")] = "local",
+) -> None:
+    """E9: score the saved best backbone + head of each arm on another item set (one H200 each, detached)."""
+    from loopwork.clm.decision import CheckpointEval
+    from loopwork.jobs import decision_checkpoint_eval, gpu_app
+
+    with gpu_app.run(detach=True):
+        for bb in [b for b in backbones.split(",") if b]:
+            cfg = CheckpointEval(
+                backbone=bb, source_run=E9_BEST[bb], data_dir=data_dir, sets=tuple(sets.split(",")), label=label
+            )
+            console.print(f"spawned E9 eval {bb}: {decision_checkpoint_eval.spawn(cfg.to_json()).object_id}")
+
+
 @cloud.command("clm-inkling")
 def cloud_clm_inkling(
     head_steps: Annotated[int, typer.Option(help="AdamW steps per contrastive head.")] = 300,
@@ -174,24 +242,61 @@ def cloud_clm_inkling(
     console.print(f"done: runs/{run_id}")
 
 
+@cloud.command("e2")
+def cloud_e2(
+    config: Annotated[Path, typer.Option(help="Halo 1-GPU YAML config.")] = Path(
+        "configs/inkling2-mini-elastic-lora.yaml"
+    ),
+    trainer: Annotated[
+        str, typer.Option(help="elastic-sft (Loopwork elastic trainer in Halo's SFT script) or sft.")
+    ] = "elastic-sft",
+    max_steps: Annotated[int | None, typer.Option(help="Optional --max_steps override for Halo SFT.")] = 25,
+    eval_from: Annotated[
+        str | None,
+        typer.Option(help="Volume checkpoint dir (e.g. /mnt/halo/checkpoints/x/checkpoint-300): eval it, no training."),
+    ] = None,
+    detach: Annotated[bool, typer.Option()] = False,
+) -> None:
+    """Launch 1x H200 (EP1, zero DeepEP) Elastic LoRA SFT on Inkling-2-Mini inside Halo 1.3.0."""
+    from loopwork.jobs import gpu_app, halo_1gpu_train
+
+    yaml_txt = config.read_text()
+    extra: tuple[str, ...] = (f"--max_steps={max_steps}",) if max_steps is not None else ()
+    run_name = "e2-" + config.stem.removeprefix("inkling2-mini-")
+    if eval_from:
+        run_name += "-eval"
+        extra = (*extra, f"--output_dir={eval_from.rstrip('/')}-eval")
+    with gpu_app.run(detach=detach):
+        if detach:
+            call = halo_1gpu_train.spawn(trainer, yaml_txt, extra, run_name, eval_from)
+            console.print(f"spawned 1xH200 E2 {run_name} ({call.object_id}); follow with `loopwork sync --watch`")
+            return
+        halo_1gpu_train.remote(trainer, yaml_txt, extra, run_name, eval_from)
+
+
 @cloud.command("ep4")
 def cloud_ep4(
     config: Annotated[Path, typer.Option(help="Halo YAML config.")] = Path(
         "configs/inkling2-mini-ep4-expert-lora.yaml"
     ),
-    trainer: Annotated[str, typer.Option(help="Halo launch target: sft or grpo/offline.")] = "sft",
+    trainer: Annotated[
+        str, typer.Option(help="sft, grpo/offline, or elastic-sft (Loopwork trainer in Halo's SFT script).")
+    ] = "sft",
+    max_steps: Annotated[int | None, typer.Option(help="Optional --max_steps override for Halo SFT.")] = None,
     detach: Annotated[bool, typer.Option()] = False,
 ) -> None:
     """Launch a 4x H100 (EP4) multi-GPU Halo training job on Modal."""
     from loopwork.jobs import gpu_app, halo_ep4_train
 
     yaml_txt = config.read_text()
+    extra = (f"--max_steps={max_steps}",) if max_steps is not None else ()
+    run_name = "e2-" + config.stem.removeprefix("inkling2-mini-")
     with gpu_app.run(detach=detach):
         if detach:
-            call = halo_ep4_train.spawn(trainer, yaml_txt)
-            console.print(f"spawned 4xH100 EP4 ({call.object_id}); follow with `loopwork sync --watch`")
+            call = halo_ep4_train.spawn(trainer, yaml_txt, extra, run_name)
+            console.print(f"spawned 4xH100 EP4 {run_name} ({call.object_id}); follow with `loopwork sync --watch`")
             return
-        halo_ep4_train.remote(trainer, yaml_txt)
+        halo_ep4_train.remote(trainer, yaml_txt, extra, run_name)
 
 
 # --- baseten ----------------------------------------------------------------------------------------
@@ -264,28 +369,136 @@ def baseten_fetch(job_id: str, root: Path = RUNS_DIR) -> None:
     console.print(f"fetched {n} file(s) into {root}" if n else urls)
 
 
+# --- brev -------------------------------------------------------------------------------------------
+brev_app = typer.Typer(no_args_is_help=True, help="NVIDIA Brev: Halo 1.3.0 container jobs via the brev CLI.")
+app.add_typer(brev_app, name="brev")
+
+
+@brev_app.command("create")
+def brev_create(
+    name: str = "loopwork-h100",
+    gpu: str = "H100",
+    types: Annotated[str, typer.Option(help="Comma-separated Brev instance types (overrides GPU defaults).")] = "",
+    dry_run: bool = False,
+) -> None:
+    """Create a Brev container instance running White Circle's unmodified Halo 1.3.0 image."""
+    from loopwork.backends.brev import create_instance
+
+    parsed = tuple(t.strip() for t in types.split(",") if t.strip()) or None
+    inst = create_instance(name, gpu=gpu, instance_types=parsed, dry_run=dry_run)
+    console.print(f"{'dry-run' if dry_run else 'ready'}: [bold]{inst}[/]")
+
+
+@brev_app.command("delete")
+def brev_delete(name: str) -> None:
+    """Delete a Brev instance to stop billing."""
+    from loopwork.backends.brev import delete_instance
+
+    delete_instance(name)
+    console.print(f"deleted [bold]{name}[/]")
+
+
+@brev_app.command("probe")
+def brev_probe(
+    instance: Annotated[str | None, typer.Option(help="Reuse an existing Brev instance name.")] = None,
+    gpu: str = "H100",
+    keep: Annotated[bool, typer.Option(help="Keep a newly created instance after the job finishes.")] = False,
+    root: Path = RUNS_DIR,
+) -> None:
+    """Verify GPU, driver, and Halo image package versions on a Brev instance."""
+    from loopwork.backends.brev import run_ephemeral_job
+
+    name, n_files = run_ephemeral_job("probe", instance=instance, gpu=gpu, keep=keep, dest=root)
+    console.print(f"brev {name}: probe done; pulled {n_files} file(s) into {root}")
+
+
+@brev_app.command("clm-inkling")
+def brev_clm_inkling(
+    head_steps: Annotated[int, typer.Option(help="AdamW steps per contrastive head.")] = 300,
+    instance: Annotated[str | None, typer.Option(help="Reuse an existing Brev instance name.")] = None,
+    gpu: str = "H100",
+    keep: Annotated[bool, typer.Option(help="Keep a newly created instance after the job finishes.")] = False,
+    root: Path = RUNS_DIR,
+) -> None:
+    """E4: train the CLM head on frozen Inkling-2-Mini and score against bare Inkling on Brev."""
+    from loopwork.backends.brev import run_ephemeral_job
+
+    name, n_files = run_ephemeral_job("clm-inkling", str(head_steps), instance=instance, gpu=gpu, keep=keep, dest=root)
+    console.print(f"brev {name}: clm-inkling done; pulled {n_files} file(s) into {root}")
+
+
+@brev_app.command("e1")
+def brev_e1(
+    passes: str = "1,2,3,4,5,6,8",
+    n: Annotated[int, typer.Option(help="Items per task.")] = 400,
+    tasks: Annotated[str, typer.Option(help="Comma list; empty = all.")] = "",
+    name: str = "e1-loop-sweep",
+    instance: Annotated[str | None, typer.Option(help="Reuse an existing Brev instance name.")] = None,
+    gpu: str = "H100",
+    keep: Annotated[bool, typer.Option(help="Keep a newly created instance after the job finishes.")] = False,
+    root: Path = RUNS_DIR,
+) -> None:
+    """E1: loop-depth sweep of Inkling-2-Mini on a Brev GPU."""
+    from loopwork.backends.brev import GPU_PRICE, run_ephemeral_job
+    from loopwork.evals.loop_sweep import SweepConfig
+
+    cfg = SweepConfig(
+        passes=tuple(int(x) for x in passes.split(",")),
+        n_per_task=n,
+        tasks=tuple(t for t in tasks.split(",") if t),
+    )
+    run_id = new_run_id(name)
+    price = str(GPU_PRICE.get(gpu.upper(), 3.24))
+    inst, n_files = run_ephemeral_job(
+        "e1",
+        run_id,
+        cfg.to_json(),
+        f"brev-{gpu.upper()}",
+        price,
+        instance=instance,
+        gpu=gpu,
+        keep=keep,
+        dest=root,
+    )
+    console.print(f"brev {inst}: {run_id} done; pulled {n_files} file(s) into {root}")
+
+
+@brev_app.command("pull")
+def brev_pull(instance: str, root: Path = RUNS_DIR) -> None:
+    """Pull `/tmp/loopwork/runs` from a Brev instance into ./runs."""
+    from loopwork.backends.brev import pull_runs
+
+    n_files = pull_runs(instance, dest=root)
+    console.print(f"pulled {n_files} file(s) from {instance} into {root}")
+
+
 @app.command("reproduce")
 def reproduce(
     stages: Annotated[str, typer.Option(help="Comma list of e0,e3,e5,e6,e7,figures, or 'all'.")] = "all",
-    on: Annotated[str, typer.Option(help="Where e0/e3/e5 run: local (CUDA, ROCm or CPU) or modal (H100).")] = "local",
+    on: Annotated[str, typer.Option(help="Where e0/e3/e5 run: local (CUDA, ROCm or CPU), modal, or brev.")] = "local",
     quick: Annotated[bool, typer.Option(help="Minutes-long smoke of every code path at tiny scale.")] = False,
     detach: Annotated[bool, typer.Option(help="--on modal: return immediately, then `loopwork sync`.")] = False,
+    instance: Annotated[str | None, typer.Option(help="--on brev: reuse an existing Brev instance name.")] = None,
+    gpu: Annotated[str, typer.Option(help="--on brev: GPU family (H100, H200, A100, L40S).")] = "H100",
+    keep: Annotated[bool, typer.Option(help="--on brev: keep a newly created instance after finishing.")] = False,
     root: Path = RUNS_DIR,
 ) -> None:
     """Re-run every experiment from scratch. See loopwork/reproduce.py for the stage list."""
     from loopwork import reproduce as rp
 
     chosen = rp.parse_stages(stages)
-    gpu = [s for s in chosen if s in rp.GPU_STAGES]
-    if gpu and on == "modal":
-        console.print(rp.launch_modal(gpu, quick=quick, detach=detach))
+    gpu_stages = [s for s in chosen if s in rp.GPU_STAGES]
+    if gpu_stages and on == "modal":
+        console.print(rp.launch_modal(gpu_stages, quick=quick, detach=detach))
         if detach:
             return
         sync(root)
-    elif gpu and on == "local":
-        rp.run_gpu_stages(gpu, root, rp.Scale.quick() if quick else rp.Scale())
-    elif gpu:
-        raise typer.BadParameter(f"--on must be local or modal, got {on!r}")
+    elif gpu_stages and on == "brev":
+        console.print(rp.launch_brev(gpu_stages, quick=quick, root=root, instance=instance, gpu=gpu, keep=keep))
+    elif gpu_stages and on == "local":
+        rp.run_gpu_stages(gpu_stages, root, rp.Scale.quick() if quick else rp.Scale())
+    elif gpu_stages:
+        raise typer.BadParameter(f"--on must be local, modal, or brev, got {on!r}")
     api = [s for s in chosen if s in rp.API_STAGES]
     if api:
         rp.run_api_stages(api, root)
