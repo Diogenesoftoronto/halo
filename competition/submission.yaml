@@ -75,7 +75,7 @@ partner:
   url: "https://huggingface.co/spaces/diogenesoftoronto/loopwork"
   video: ""
 
-final_review: false
+final_review: true
 trajectories: []
 builds_on:
   - "https://github.com/whitecircle/halo"
